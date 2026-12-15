@@ -311,6 +311,16 @@ impl Engine {
             return;
         }
 
+        if self.modifiers & SHORTCUT != 0 {
+            // A shortcut (Ctrl+C, Alt+Tab, Super+...), not text. Whatever
+            // was buffered before it is no longer contiguous on screen, and
+            // the shortcut may have changed the text (paste, select all).
+            // This includes Ctrl+Backspace, which deletes a whole word, not
+            // one character.
+            self.forget_words();
+            return;
+        }
+
         if code == KeyCode::KEY_BACKSPACE {
             if self.buffer.pop().is_none() {
                 // Deleting past the current word eats into what follows the
@@ -320,14 +330,6 @@ impl Engine {
                     _ => self.last_word = None,
                 }
             }
-            return;
-        }
-
-        if self.modifiers & SHORTCUT != 0 {
-            // A shortcut (Ctrl+C, Alt+Tab, Super+...), not text. Whatever
-            // was buffered before it is no longer contiguous on screen, and
-            // the shortcut may have changed the text (paste, select all).
-            self.forget_words();
             return;
         }
 
@@ -548,10 +550,17 @@ impl Engine {
             return Some(cached.clone());
         }
         let slug = evdev_name.to_lowercase().replace(' ', "-");
+        // An exact match wins over a partial one: e.g. "foo-keyboard" must
+        // not resolve to an earlier-listed "foo" just because it contains it.
         if let Some(kb) = self
             .keyboards
             .iter()
-            .find(|kb| kb.name == slug || kb.name.contains(&slug) || slug.contains(&kb.name))
+            .find(|kb| kb.name == slug)
+            .or_else(|| {
+                self.keyboards
+                    .iter()
+                    .find(|kb| kb.name.contains(&slug) || slug.contains(&kb.name))
+            })
         {
             self.resolved_devices
                 .insert(evdev_name.to_string(), kb.name.clone());
@@ -653,11 +662,17 @@ impl Engine {
     /// Answers a request from the control socket (`linuxautoswitch status` /
     /// `pause` / `resume` / `toggle`).
     pub fn handle_control(&mut self, request: control::ControlRequest) -> control::ControlResponse {
+        let was_paused = self.paused;
         match request {
             control::ControlRequest::Status => {}
             control::ControlRequest::Pause => self.paused = true,
             control::ControlRequest::Resume => self.paused = false,
             control::ControlRequest::Toggle => self.paused = !self.paused,
+        }
+        if self.paused != was_paused {
+            // Same as the pause hotkey: a word from before the pause must not
+            // be retyped after it.
+            self.forget_words();
         }
         control::ControlResponse {
             paused: self.paused,
@@ -1284,6 +1299,62 @@ mod tests {
         let engine = Engine::new(cfg);
         assert_eq!(engine.toggle_pause_mask, 0);
         assert_eq!(engine.manual_correct_key, None);
+    }
+
+    #[test]
+    fn ctrl_backspace_drops_the_whole_word() {
+        let mut cfg = Config::default();
+        cfg.general.eager_correction = false;
+        let mut engine = Engine::new(cfg);
+        engine.last_lang = Some(Lang::En);
+        for code in [KeyCode::KEY_Q, KeyCode::KEY_X, KeyCode::KEY_Z] {
+            tap(&mut engine, code);
+        }
+        tap(&mut engine, KeyCode::KEY_SPACE);
+        for code in [KeyCode::KEY_Q, KeyCode::KEY_X] {
+            tap(&mut engine, code);
+        }
+        // Ctrl+Backspace deletes a whole word, not one character, so
+        // neither word can be retyped safely afterwards.
+        engine.handle_key("kbd", KeyCode::KEY_LEFTCTRL, DOWN);
+        tap(&mut engine, KeyCode::KEY_BACKSPACE);
+        engine.handle_key("kbd", KeyCode::KEY_LEFTCTRL, UP);
+        assert!(engine.buffer.is_empty());
+        assert!(engine.last_word.is_none());
+    }
+
+    #[test]
+    fn exact_device_name_beats_a_partial_match() {
+        let mut engine = Engine::new(Config::default());
+        let kb = |name: &str| hypr::KeyboardDevice {
+            name: name.to_string(),
+            main: false,
+            active_keymap: String::new(),
+        };
+        engine.keyboards = vec![
+            kb("8bitdo-8bitdo-retro-keyboard-receiver"),
+            kb("8bitdo-8bitdo-retro-keyboard-receiver-keyboard"),
+        ];
+        assert_eq!(
+            engine
+                .resolve_hypr_device_name("8BitDo 8BitDo Retro Keyboard Receiver Keyboard")
+                .as_deref(),
+            Some("8bitdo-8bitdo-retro-keyboard-receiver-keyboard")
+        );
+    }
+
+    #[test]
+    fn pausing_from_the_control_socket_forgets_the_last_word() {
+        let mut engine = Engine::new(Config::default());
+        engine.last_lang = Some(Lang::En);
+        for code in [KeyCode::KEY_Q, KeyCode::KEY_X, KeyCode::KEY_Z] {
+            tap(&mut engine, code);
+        }
+        tap(&mut engine, KeyCode::KEY_SPACE);
+        assert!(engine.last_word.is_some());
+        engine.handle_control(control::ControlRequest::Pause);
+        engine.handle_control(control::ControlRequest::Resume);
+        assert!(engine.last_word.is_none());
     }
 
     #[test]
